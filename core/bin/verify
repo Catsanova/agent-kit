@@ -59,7 +59,7 @@ json_str() { # escape a string for JSON
 NAMES=(); CMDS=(); OPTS=()
 load_gates() {
   [ -f "$GATES_FILE" ] || die "no gates file at .agent/gates (run agent-kit init, or create it)"
-  local line n=0 re='^([A-Za-z0-9_.-]+)(\?(\(([^)]+)\))?)?:[[:space:]]*(.+)$' probe
+  local line n=0 prev re='^([A-Za-z0-9_.-]+)(\?(\(([^)]+)\))?)?:[[:space:]]*(.+)$' probe
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
     case "$line" in ''|'#'*|[[:space:]]'#'*) continue ;; esac
@@ -67,6 +67,9 @@ load_gates() {
       # OPTS holds the tool to probe for an optional gate, or "" for a required one.
       probe=""
       if [ -n "${BASH_REMATCH[2]}" ]; then probe="${BASH_REMATCH[4]:-${BASH_REMATCH[5]%% *}}"; fi
+      for prev in ${NAMES[@]+"${NAMES[@]}"}; do
+        [ "$prev" = "${BASH_REMATCH[1]}" ] && die ".agent/gates:$n: duplicate gate name '$prev'"
+      done
       NAMES+=("${BASH_REMATCH[1]}"); OPTS+=("$probe"); CMDS+=("${BASH_REMATCH[5]}")
     elif [[ "$line" =~ ^[[:space:]]*$ ]]; then continue
     else die ".agent/gates:$n: expected 'name: command', got: $line"; fi
@@ -92,7 +95,7 @@ check_evidence() {
 FAIL_FAST=0; SELECTED=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --list) load_gates; for i in "${!NAMES[@]}"; do printf '%-12s %s\n' "${NAMES[$i]}${OPTS[$i]:+?(${OPTS[$i]})}" "${CMDS[$i]}"; done; exit 0 ;;
+    --list) load_gates; for i in "${!NAMES[@]}"; do printf '%-20s %s\n' "${NAMES[$i]}${OPTS[$i]:+ (optional)}" "${CMDS[$i]}"; done; exit 0 ;;
     --check) check_evidence; exit 0 ;;
     --fail-fast) FAIL_FAST=1 ;;
     -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;

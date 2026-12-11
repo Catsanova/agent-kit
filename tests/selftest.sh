@@ -75,6 +75,11 @@ scenario_core() {
   check "summary records FAIL" grep -q '"result": "FAIL"' "$d/.agent/evidence/latest/summary.json"
   rm "$d/conflict.txt"
 
+  printf 'forbid: true\n' >> "$d/.agent/gates"
+  (cd "$d" && .agent/bin/verify) >/dev/null 2>&1 && code=0 || code=$?
+  check "duplicate gate name exits 2" test "$code" -eq 2
+  git -C "$d" checkout -q .agent/gates
+
   printf 'broken line without colon\n' >> "$d/.agent/gates"
   (cd "$d" && .agent/bin/verify) >/dev/null 2>&1 && code=0 || code=$?
   check "malformed gates file exits 2" test "$code" -eq 2
@@ -320,6 +325,8 @@ scenario_multi() {
   check "go block kept" grep -q "agent-kit:begin lang/go" "$d/AGENTS.md"
   local before; before="$(cat "$d/.agent/gates")"
   "$AK" init --lang python "$d" >/dev/null
+  check "colliding gate names get a pack prefix" grep -q "^python-test:" "$d/.agent/gates"
+  check "verify accepts the merged gates file" sh -c "cd '$d' && .agent/bin/verify --list"
   check "re-adding a pack does not duplicate gates" test "$before" = "$(cat "$d/.agent/gates")"
 }
 

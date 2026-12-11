@@ -91,6 +91,19 @@ detect_packs() {
   echo "${found[@]+"${found[@]}"}"
 }
 
+# pack_gates PACK EXISTING_GATES_FILE: print the pack's gate section, prefixing any gate name that
+# already exists (e.g. two packs both defining "lint" -> "typescript-lint") so names stay unique.
+pack_gates() {
+  local p="$1" existing="$2" line name rest
+  echo; echo "# --- $(pack_field "$p" name) (agent-kit pack: $p) ---"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) echo "$line"; continue ;; esac
+    name="${line%%:*}"; rest="${line#*:}"
+    if grep -qE "^${name%%[?]*}(\?[^:]*)?:" "$existing" 2>/dev/null; then name="$p-$name"; fi
+    echo "$name:$rest"
+  done < "$KIT/languages/$p/gates"
+}
+
 lock_get() { [ -f "$T/.agent/kit.lock" ] && sed -n "s/^$1=//p" "$T/.agent/kit.lock" || true; }
 
 write_lock() {
@@ -176,14 +189,14 @@ cmd_init() {
   # Gates: core gates plus each pack's gates, seeded once; packs added later are appended.
   if [ ! -f "$T/.agent/gates" ]; then
     cp "$KIT/core/templates/gates" "$tmp/gates"
-    for p in $packs; do { echo; echo "# --- $(pack_field "$p" name) (agent-kit pack: $p) ---"; cat "$KIT/languages/$p/gates"; } >> "$tmp/gates"; done
+    for p in $packs; do pack_gates "$p" "$tmp/gates" > "$tmp/pg"; cat "$tmp/pg" >> "$tmp/gates"; done
     seed "$tmp/gates" "$T/.agent/gates"
     new_packs=""
   fi
   for p in $new_packs; do
     if ! grep -q "(agent-kit pack: $p)" "$T/.agent/gates"; then
       say "  append ${p} gates to .agent/gates"; CHANGES=$((CHANGES + 1))
-      [ "$DRY" = 1 ] || { echo; echo "# --- $(pack_field "$p" name) (agent-kit pack: $p) ---"; cat "$KIT/languages/$p/gates"; } >> "$T/.agent/gates"
+      [ "$DRY" = 1 ] || { pack_gates "$p" "$T/.agent/gates" > "$tmp/pg"; cat "$tmp/pg" >> "$T/.agent/gates"; }
     fi
   done
   # Pack forbid rules: appended once per pack (the seeded file is project-owned after that).
@@ -244,8 +257,8 @@ cmd_sync() {
     for p in $packs; do
       while IFS= read -r line; do
         case "$line" in ''|'#'*) continue ;; esac
-        local gname="${line%%:*}"; gname="${gname%\?}"
-        grep -qE "^${gname}\??:" "$T/.agent/gates" || say "  suggest: .agent/gates has no '$gname' gate; the $p pack suggests: $line"
+        local gname="${line%%:*}"; gname="${gname%%\?*}"
+        grep -qE "^($p-)?${gname}(\?[^:]*)?:" "$T/.agent/gates" || say "  suggest: .agent/gates has no '$gname' gate; the $p pack suggests: $line"
       done < "$KIT/languages/$p/gates"
     done
     say "  $CHANGES changes"

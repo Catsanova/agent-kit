@@ -1,6 +1,7 @@
 # Gates run by .agent/bin/verify, in order, from the repo root. Project-owned: edit freely.
 #   name: command       a gate; non-zero exit fails verify
 #   name?: command      optional; SKIP (shown in evidence) when the first word is not installed
+#   name?(tool): command  optional, probing for `tool` instead of the first word
 # Order cheap-and-deterministic first: format, lint, types, rules, then tests.
 # Stage 0: wrap the commands this project already has. Add tools in later stages (docs/adoption.md).
 
