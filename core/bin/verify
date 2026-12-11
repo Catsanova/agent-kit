@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Managed by agent-kit: `agent-kit sync` overwrites this file. Configure gates in .agent/gates.
+#
+# verify: run the project's gates and record evidence of the result.
+#
+#   .agent/bin/verify                run every gate in .agent/gates, in order
+#   .agent/bin/verify lint test      run only the named gates (evidence marked "partial")
+#   .agent/bin/verify --fail-fast    stop at the first failing gate
+#   .agent/bin/verify --list         list gates
+#   .agent/bin/verify --check        is the latest evidence a full, passing run of the current tree?
+#
+# Gate file format (.agent/gates), one gate per line, run with bash from the repo root:
+#   name: command
+#   name?: command      optional: SKIP (not FAIL) when the command's first word is not installed
+#   name?(tool): command  optional, probing for `tool` instead (e.g. deny?(cargo-deny): cargo deny check)
+#
+# Evidence goes to .agent/evidence/latest/{summary.txt,summary.json,<gate>.log}.
+# Env: VERIFY_VERBOSE=1 streams gate output; VERIFY_TAIL=N lines of a failing log to print (default 40).
+# Exit: 0 pass, 1 a gate failed (or --check not fresh), 2 usage or config error.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+GATES_FILE="$ROOT/.agent/gates"
+EVIDENCE_DIR="$ROOT/.agent/evidence"
+LATEST="$EVIDENCE_DIR/latest"
+TAIL_LINES="${VERIFY_TAIL:-40}"
+
+die() { printf 'verify: %s\n' "$*" >&2; exit 2; }
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
+  else shasum -a 256 | cut -d' ' -f1; fi
+}
+
+# A fingerprint of the working tree (HEAD + uncommitted changes + untracked, non-ignored files),
+# so evidence can be matched to the exact code it was produced from.
+fingerprint() {
+  cd "$ROOT"
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "no-git"; return; fi
+  local ex=':(exclude).agent/evidence'
+  # shellcheck disable=SC2016 # $1 is expanded by the inner sh, not here
+  {
+    if git rev-parse -q --verify HEAD >/dev/null; then
+      git rev-parse HEAD
+      git diff HEAD --binary -- . "$ex"
+      git ls-files -o --exclude-standard -z -- . "$ex" | sort -z | xargs -0 -I{} sh -c 'printf "%s\n" "$1"; cat "$1"' _ {}
+    else
+      git ls-files -c -o --exclude-standard -z -- . "$ex" | sort -z | xargs -0 -I{} sh -c 'printf "%s\n" "$1"; cat "$1" 2>/dev/null' _ {}
+    fi
+  } | sha256
+}
+
+json_str() { # escape a string for JSON
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\t'/\\t}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"
+  printf '"%s"' "$s"
+}
+
+NAMES=(); CMDS=(); OPTS=()
+load_gates() {
+  [ -f "$GATES_FILE" ] || die "no gates file at .agent/gates (run agent-kit init, or create it)"
+  local line n=0 re='^([A-Za-z0-9_.-]+)(\?(\(([^)]+)\))?)?:[[:space:]]*(.+)$' probe
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    case "$line" in ''|'#'*|[[:space:]]'#'*) continue ;; esac
+    if [[ "$line" =~ $re ]]; then
+      # OPTS holds the tool to probe for an optional gate, or "" for a required one.
+      probe=""
+      if [ -n "${BASH_REMATCH[2]}" ]; then probe="${BASH_REMATCH[4]:-${BASH_REMATCH[5]%% *}}"; fi
+      NAMES+=("${BASH_REMATCH[1]}"); OPTS+=("$probe"); CMDS+=("${BASH_REMATCH[5]}")
+    elif [[ "$line" =~ ^[[:space:]]*$ ]]; then continue
+    else die ".agent/gates:$n: expected 'name: command', got: $line"; fi
+  done < "$GATES_FILE"
+  [ "${#NAMES[@]}" -gt 0 ] || die ".agent/gates defines no gates"
+}
+
+check_evidence() {
+  local s="$LATEST/summary.json"
+  [ -f "$s" ] || { echo "verify --check: no evidence (run .agent/bin/verify)"; exit 1; }
+  local fp result scope
+  fp="$(sed -n 's/^  "fingerprint": "\(.*\)",$/\1/p' "$s")"
+  result="$(sed -n 's/^  "result": "\(.*\)",$/\1/p' "$s")"
+  scope="$(sed -n 's/^  "scope": "\(.*\)",$/\1/p' "$s")"
+  local now; now="$(fingerprint)"
+  if [ "$now" = "no-git" ]; then echo "verify --check: unknown (not a git repo, cannot fingerprint)"; exit 1; fi
+  if [ "$fp" != "$now" ]; then echo "verify --check: stale (tree changed since last verify)"; exit 1; fi
+  if [ "$scope" != "full" ]; then echo "verify --check: partial (last run was a subset of gates)"; exit 1; fi
+  if [ "$result" != "PASS" ]; then echo "verify --check: failing (last full run: $result)"; exit 1; fi
+  echo "verify --check: fresh (full PASS on current tree ${now:0:12})"
+}
+
+FAIL_FAST=0; SELECTED=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list) load_gates; for i in "${!NAMES[@]}"; do printf '%-12s %s\n' "${NAMES[$i]}${OPTS[$i]:+?(${OPTS[$i]})}" "${CMDS[$i]}"; done; exit 0 ;;
+    --check) check_evidence; exit 0 ;;
+    --fail-fast) FAIL_FAST=1 ;;
+    -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *) SELECTED+=("$1") ;;
+  esac
+  shift
+done
+
+load_gates
+SCOPE=full
+if [ "${#SELECTED[@]}" -gt 0 ]; then
+  SCOPE=partial
+  for s in "${SELECTED[@]}"; do
+    found=0; for n in "${NAMES[@]}"; do [ "$n" = "$s" ] && found=1; done
+    [ "$found" = 1 ] || die "unknown gate '$s' (see .agent/bin/verify --list)"
+  done
+fi
+
+rm -rf "$LATEST"; mkdir -p "$LATEST"
+STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; T0=$SECONDS
+RESULT=PASS; ROWS=(); JSON_GATES=()
+
+for i in "${!NAMES[@]}"; do
+  name="${NAMES[$i]}"; cmd="${CMDS[$i]}"; opt="${OPTS[$i]}"
+  if [ "$SCOPE" = partial ]; then
+    want=0; for s in "${SELECTED[@]}"; do [ "$s" = "$name" ] && want=1; done
+    [ "$want" = 1 ] || continue
+  fi
+  log="$LATEST/$name.log"; t=$SECONDS; code=0; status=PASS
+  if [ -n "$opt" ] && ! command -v "$opt" >/dev/null 2>&1 && [ ! -x "$ROOT/$opt" ]; then
+    status=SKIP; code=0; echo "skipped: '$opt' not installed (optional gate)" > "$log"
+  else
+    if [ "${VERIFY_VERBOSE:-0}" = 1 ]; then
+      (cd "$ROOT" && bash -c "$cmd") 2>&1 | tee "$log" || code=${PIPESTATUS[0]}
+    else
+      (cd "$ROOT" && bash -c "$cmd") >"$log" 2>&1 || code=$?
+    fi
+    [ "$code" -eq 0 ] || status=FAIL
+  fi
+  dur=$((SECONDS - t))
+  printf '%-4s  %-12s %4ss  %s\n' "$status" "$name" "$dur" "$cmd"
+  ROWS+=("$(printf '%-4s  %-12s %4ss  %s' "$status" "$name" "$dur" "$cmd")")
+  JSON_GATES+=("    {\"name\": $(json_str "$name"), \"command\": $(json_str "$cmd"), \"status\": \"$status\", \"exit_code\": $code, \"seconds\": $dur, \"log\": $(json_str ".agent/evidence/latest/$name.log")}")
+  if [ "$status" = FAIL ]; then
+    RESULT=FAIL
+    [ "$code" -eq 127 ] && echo "      hint: command not found. Install it, fix the command, or mark the gate optional ('$name?:')."
+    echo "      --- last $TAIL_LINES lines of .agent/evidence/latest/$name.log ---"
+    tail -n "$TAIL_LINES" "$log" | sed 's/^/      /'
+    [ "$FAIL_FAST" = 1 ] && break
+  fi
+done
+
+TOTAL=$((SECONDS - T0))
+FP="$(fingerprint)"
+HEAD_SHA="$(cd "$ROOT" && git rev-parse -q --verify HEAD 2>/dev/null || echo none)"
+DIRTY=false; [ -n "$(cd "$ROOT" && git status --porcelain -- . ':(exclude).agent/evidence' 2>/dev/null)" ] && DIRTY=true
+[ "$FAIL_FAST" = 1 ] && [ "$RESULT" = FAIL ] && SCOPE=partial
+
+{
+  echo "verify: $RESULT  scope=$SCOPE  ${#ROWS[@]} gates  ${TOTAL}s  $STARTED"
+  echo "tree: ${FP:0:12}  head=${HEAD_SHA:0:12}  dirty=$DIRTY"
+  printf '%s\n' "${ROWS[@]}"
+} > "$LATEST/summary.txt"
+
+{
+  echo "{"
+  echo "  \"started\": \"$STARTED\","
+  echo "  \"seconds\": $TOTAL,"
+  echo "  \"head\": \"$HEAD_SHA\","
+  echo "  \"dirty\": $DIRTY,"
+  echo "  \"fingerprint\": \"$FP\","
+  echo "  \"scope\": \"$SCOPE\","
+  echo "  \"result\": \"$RESULT\","
+  echo "  \"gates\": ["
+  last=$((${#JSON_GATES[@]} - 1))
+  for i in "${!JSON_GATES[@]}"; do
+    if [ "$i" -lt "$last" ]; then echo "${JSON_GATES[$i]},"; else echo "${JSON_GATES[$i]}"; fi
+  done
+  echo "  ]"
+  echo "}"
+} > "$LATEST/summary.json"
+
+printf '%s\t%s\t%s\t%s\t%s\n' "$STARTED" "$RESULT" "$SCOPE" "${FP:0:12}" "$TOTAL" >> "$EVIDENCE_DIR/history.tsv"
+echo "verify: $RESULT ($SCOPE, ${TOTAL}s). Evidence: .agent/evidence/latest/summary.txt"
+[ "$RESULT" = PASS ]

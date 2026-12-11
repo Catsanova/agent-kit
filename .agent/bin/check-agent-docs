@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Managed by agent-kit: `agent-kit sync` overwrites this file.
+#
+# check-agent-docs: keep agent-facing docs short, true and finished.
+#
+#   .agent/bin/check-agent-docs [file...]   default: AGENTS.md CLAUDE.md docs/feature-map.md (those that exist)
+#
+# Checks:
+#   - AGENTS.md is at most AGENT_DOCS_MAX_LINES lines (default 150). Short files get read; long ones get skimmed.
+#   - CLAUDE.md (if present) stays a stub that points at AGENTS.md (at most 15 lines).
+#   - agent-kit managed blocks are balanced.
+#   - Every backticked repo path (starting with ./ .agent/ docs/ scripts/ bin/ src/ cmd/ internal/
+#     pkg/ crates/ lib/ app/ apps/ packages/ tests/ test/) exists. Docs that point at deleted paths mislead.
+#   - TODO(agent-kit) placeholders: a warning at stage 0, a failure from stage 1 (stage is in .agent/kit.lock).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+MAX="${AGENT_DOCS_MAX_LINES:-150}"
+cd "$ROOT"
+
+STAGE=0
+[ -f .agent/kit.lock ] && STAGE="$(sed -n 's/^stage=//p' .agent/kit.lock)"
+STAGE="${STAGE:-0}"
+
+FILES=("$@")
+if [ "${#FILES[@]}" -eq 0 ]; then
+  for f in AGENTS.md CLAUDE.md docs/feature-map.md; do [ -f "$f" ] && FILES+=("$f"); done
+fi
+[ "${#FILES[@]}" -gt 0 ] || { echo "check-agent-docs: no AGENTS.md found" >&2; exit 1; }
+
+errors=0; warnings=0
+err()  { echo "ERROR $*"; errors=$((errors + 1)); }
+warn() { echo "WARN  $*"; warnings=$((warnings + 1)); }
+
+PATH_RE='^(\./|\.agent/|docs/|scripts/|bin/|src/|cmd/|internal/|pkg/|crates/|lib/|app/|apps/|packages/|tests?/)'
+
+for f in "${FILES[@]}"; do
+  [ -f "$f" ] || { err "$f: not found"; continue; }
+  lines="$(wc -l < "$f" | tr -d ' ')"
+  case "$f" in
+    AGENTS.md|*/AGENTS.md)
+      [ "$lines" -le "$MAX" ] || err "$f: $lines lines (budget $MAX). Push rules into code or checks; see .agent/skills/push-lower/SKILL.md" ;;
+    CLAUDE.md|*/CLAUDE.md)
+      [ "$lines" -le 15 ] || warn "$f: $lines lines. Keep it a stub that points at AGENTS.md so the two cannot drift."
+      grep -q 'AGENTS.md' "$f" || err "$f: does not reference AGENTS.md" ;;
+  esac
+
+  begins="$(grep -c '^<!-- agent-kit:begin ' "$f" || true)"
+  ends="$(grep -c '^<!-- agent-kit:end ' "$f" || true)"
+  [ "$begins" = "$ends" ] || err "$f: $begins agent-kit:begin markers but $ends agent-kit:end markers"
+
+  todos="$(grep -n 'TODO(agent-kit)' "$f" || true)"
+  if [ -n "$todos" ]; then
+    n="$(printf '%s\n' "$todos" | wc -l | tr -d ' ')"
+    if [ "$STAGE" -ge 1 ]; then err "$f: $n unfilled TODO(agent-kit) placeholders (line $(printf '%s' "$todos" | head -1 | cut -d: -f1))"
+    else warn "$f: $n unfilled TODO(agent-kit) placeholders (fails from stage 1)"; fi
+  fi
+
+  # Backticked paths: take the first word inside each `...` span.
+  # shellcheck disable=SC2016 # the backticks are literal
+  while IFS= read -r tok; do
+    p="${tok%% *}"; p="${p%%:*}"; p="${p%[.,;)]}"
+    [[ "$p" =~ $PATH_RE ]] || continue
+    case "$p" in *'*'*|*'<'*|*'{'*|*'$'*|*'...'*|.agent/evidence/*) continue ;; esac
+    [ -e "$p" ] || err "$f: references \`$p\`, which does not exist"
+  done < <(grep -o '`[^`]*`' "$f" | tr -d '`' | sort -u)
+done
+
+echo "check-agent-docs: ${#FILES[@]} files, $errors errors, $warnings warnings (stage $STAGE)"
+[ "$errors" -eq 0 ]

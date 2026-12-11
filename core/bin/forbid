@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Managed by agent-kit: `agent-kit sync` overwrites this file. Add rules in .agent/forbid.rules.
+#
+# forbid: fail when a banned pattern appears in the code. The cheapest deterministic check there is;
+# use it when an agent repeats a mistake that no linter rule covers yet (see skills/push-lower).
+#
+#   .agent/bin/forbid             check every rule
+#   .agent/bin/forbid --list      list rules
+#
+# Rule file format (.agent/forbid.rules):
+#   [rule-name]
+#   pattern: <POSIX extended regex, matched per line by git grep -E>
+#   paths:   <space-separated git glob pathspecs>      (optional; default: whole repo)
+#   except:  <space-separated git glob pathspecs>      (optional)
+#   why:     <one line: what to do instead>             (shown on failure; required)
+#
+# Portability: use POSIX classes ([[:space:]], [0-9], [^[:alnum:]_]) rather than \b, \d, \s.
+# Tracked and untracked files are searched; .gitignore'd files are not.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+RULES="$ROOT/.agent/forbid.rules"
+MAX_HITS="${FORBID_MAX_HITS:-20}"
+
+[ -f "$RULES" ] || { echo "forbid: no .agent/forbid.rules; nothing to check"; exit 0; }
+cd "$ROOT"
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "forbid: needs a git repository" >&2; exit 2; }
+
+LIST=0; [ "${1:-}" = "--list" ] && LIST=1
+failed=0; checked=0
+name=""; pattern=""; paths=""; except=""; why=""
+
+trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+run_rule() {
+  [ -n "$name" ] || return 0
+  if [ -z "$pattern" ] || [ -z "$why" ]; then
+    echo "forbid: rule [$name] needs both 'pattern:' and 'why:'" >&2; exit 2
+  fi
+  checked=$((checked + 1))
+  if [ "$LIST" = 1 ]; then printf '%-24s %s\n' "$name" "$why"; return 0; fi
+  local specs=() p
+  if [ -n "$paths" ]; then for p in $paths; do specs+=(":(glob)$p"); done; else specs+=("."); fi
+  for p in $except; do specs+=(":(glob,exclude)$p"); done
+  specs+=(":(exclude).agent/forbid.rules" ":(exclude).agent/evidence")
+  local hits code=0
+  hits="$(set -f; git grep --untracked -I -n -E -e "$pattern" -- "${specs[@]}" 2>&1)" || code=$?
+  if [ "$code" -eq 0 ]; then
+    failed=$((failed + 1))
+    echo "FORBID [$name] $why"
+    printf '%s\n' "$hits" | head -n "$MAX_HITS" | sed 's/^/  /'
+    local n; n="$(printf '%s\n' "$hits" | wc -l | tr -d ' ')"
+    [ "$n" -gt "$MAX_HITS" ] && echo "  ... and $((n - MAX_HITS)) more"
+  elif [ "$code" -ne 1 ]; then
+    echo "forbid: rule [$name] could not run: $hits" >&2; exit 2
+  fi
+  return 0
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    ''|'#'*) continue ;;
+    '['*']')
+      run_rule
+      name="${line#[}"; name="${name%]}"; pattern=""; paths=""; except=""; why="" ;;
+    pattern:*) pattern="$(trim "${line#pattern:}")" ;;
+    paths:*)   paths="$(trim "${line#paths:}")" ;;
+    except:*)  except="$(trim "${line#except:}")" ;;
+    why:*)     why="$(trim "${line#why:}")" ;;
+    *) [[ "$line" =~ ^[[:space:]]*$ ]] || { echo "forbid: cannot parse line: $line" >&2; exit 2; } ;;
+  esac
+done < "$RULES"
+run_rule
+
+[ "$LIST" = 1 ] && exit 0
+if [ "$failed" -gt 0 ]; then
+  echo "forbid: $failed of $checked rules violated. Fix the code; do not delete the rule to get green."
+  exit 1
+fi
+echo "forbid: $checked rules, no violations"

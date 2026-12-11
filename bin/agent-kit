@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# agent-kit: install and sync the agent tooling kit into project repositories.
+#
+#   agent-kit init   [--lang a,b] [--stage N] [--dry-run] [DIR]   adopt the kit, or add packs / raise the stage
+#   agent-kit sync   [--dry-run] [DIR...]                          refresh managed files from this kit
+#   agent-kit doctor [DIR]                                         report drift, stage and evidence state
+#   agent-kit packs                                                list language packs
+#   agent-kit version
+#
+# DIR defaults to the current directory. init is idempotent: re-run it to add a pack or move up a stage.
+#
+# Ownership (the rule that keeps sync safe):
+#   managed  .agent/bin/*, .agent/skills/*, and <!-- agent-kit:begin/end --> blocks in AGENTS.md.
+#            sync overwrites these. Do not edit them in a project; change the kit instead.
+#   project  everything else: AGENTS.md outside blocks, CLAUDE.md, .agent/gates, .agent/forbid.rules,
+#            .agent/mistakes.md, and language configs. Written once if absent, never overwritten.
+set -euo pipefail
+
+KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KIT_VERSION="$(cat "$KIT/VERSION")"
+DRY=0
+CHANGES=0
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'agent-kit: %s\n' "$*" >&2; exit 2; }
+kit_commit() { git -C "$KIT" rev-parse --short HEAD 2>/dev/null || echo unknown; }
+
+# --- file operations (all honour --dry-run and report what they change) ----------------------
+
+# put SRC DEST [mode]: write a managed file, overwriting if different.
+put() {
+  local src="$1" dest="$2" mode="${3:-644}"
+  if [ -f "$dest" ] && cmp -s "$src" "$dest"; then return 0; fi
+  local verb=update; [ -f "$dest" ] || verb=create
+  say "  $verb ${dest#"$T"/}"; CHANGES=$((CHANGES + 1))
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$(dirname "$dest")"; cp "$src" "$dest"; chmod "$mode" "$dest"
+}
+
+# seed SRC DEST: write a project-owned file only if it does not exist.
+seed() {
+  local src="$1" dest="$2"
+  [ -e "$dest" ] && return 0
+  say "  create ${dest#"$T"/}"; CHANGES=$((CHANGES + 1))
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$(dirname "$dest")"; cp "$src" "$dest"
+}
+
+# append_once FILE LINE: add a line to a file unless an identical line is present.
+append_once() {
+  local file="$1" line="$2"
+  [ -f "$file" ] && grep -qxF "$line" "$file" && return 0
+  say "  append to ${file#"$T"/}: $line"; CHANGES=$((CHANGES + 1))
+  [ "$DRY" = 1 ] && return 0
+  if [ -s "$file" ] && [ -n "$(tail -c1 "$file")" ]; then printf '\n' >> "$file"; fi
+  printf '%s\n' "$line" >> "$file"
+}
+
+# block FILE ID SRC: make the managed block ID in FILE contain exactly SRC; append it if missing.
+block() {
+  local file="$1" id="$2" src="$3" tmp
+  tmp="$(mktemp)"
+  if grep -qxF "<!-- agent-kit:begin $id -->" "$file"; then
+    awk -v id="$id" -v src="$src" '
+      $0 == "<!-- agent-kit:begin " id " -->" { print; while ((getline l < src) > 0) print l; close(src); skip = 1; next }
+      $0 == "<!-- agent-kit:end " id " -->"   { skip = 0 }
+      !skip { print }' "$file" > "$tmp"
+  else
+    { cat "$file"; [ -n "$(tail -c1 "$file")" ] && echo; echo
+      echo "<!-- agent-kit:begin $id -->"; cat "$src"; echo "<!-- agent-kit:end $id -->"; } > "$tmp"
+  fi
+  if cmp -s "$tmp" "$file"; then rm -f "$tmp"; return 0; fi
+  say "  update ${file#"$T"/} [block $id]"; CHANGES=$((CHANGES + 1))
+  if [ "$DRY" = 1 ]; then rm -f "$tmp"; else cat "$tmp" > "$file"; rm -f "$tmp"; fi
+}
+
+# --- packs -----------------------------------------------------------------------------------
+
+pack_field() { sed -n "s/^$2=//p" "$KIT/languages/$1/pack.conf"; }
+all_packs() { local d; for d in "$KIT"/languages/*/; do basename "$d"; done; }
+
+detect_packs() {
+  local dir="$1" p m found=()
+  for p in $(all_packs); do
+    for m in $(pack_field "$p" detect); do
+      if [ -n "$(find "$dir" -maxdepth 2 -name "$m" -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | head -n1)" ]; then
+        found+=("$p"); break
+      fi
+    done
+  done
+  echo "${found[@]+"${found[@]}"}"
+}
+
+lock_get() { [ -f "$T/.agent/kit.lock" ] && sed -n "s/^$1=//p" "$T/.agent/kit.lock" || true; }
+
+write_lock() {
+  local packs="$1" stage="$2" tmp
+  tmp="$(mktemp)"
+  {
+    echo "# Written by agent-kit. Commit it: it records which kit version and packs this repo uses."
+    echo "kit_version=$KIT_VERSION"
+    echo "kit_commit=$(kit_commit)"
+    echo "kit_source=$KIT"
+    echo "packs=$packs"
+    echo "stage=$stage"
+  } > "$tmp"
+  if [ -f "$T/.agent/kit.lock" ] && cmp -s "$tmp" "$T/.agent/kit.lock"; then rm -f "$tmp"; return 0; fi
+  put "$tmp" "$T/.agent/kit.lock"; rm -f "$tmp"
+}
+
+# --- managed content (shared by init and sync) -------------------------------------------------
+
+install_managed() {
+  local f s
+  for f in "$KIT"/core/bin/*; do put "$f" "$T/.agent/bin/$(basename "$f")" 755; done
+  for s in "$KIT"/skills/*/; do
+    for f in "$s"*; do put "$f" "$T/.agent/skills/$(basename "$s")/$(basename "$f")"; done
+  done
+}
+
+refresh_blocks() {
+  local packs="$1" p
+  [ -f "$T/AGENTS.md" ] || return 0
+  block "$T/AGENTS.md" core/done "$KIT/core/blocks/core-done.md"
+  block "$T/AGENTS.md" core/playbooks "$KIT/core/blocks/core-playbooks.md"
+  for p in $packs; do block "$T/AGENTS.md" "lang/$p" "$KIT/languages/$p/AGENTS.block.md"; done
+}
+
+# --- commands ----------------------------------------------------------------------------------
+
+cmd_init() {
+  local langs="" stage=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lang) langs="${2//,/ }"; shift ;;
+      --lang=*) langs="${1#--lang=}"; langs="${langs//,/ }" ;;
+      --stage) stage="$2"; shift ;;
+      --stage=*) stage="${1#--stage=}" ;;
+      --dry-run) DRY=1 ;;
+      -*) die "init: unknown option $1" ;;
+      *) T="$1" ;;
+    esac
+    shift
+  done
+  [ -d "$T" ] || die "init: $T is not a directory"
+  T="$(cd "$T" && pwd)"
+
+  local old_packs old_stage p
+  old_packs="$(lock_get packs)"; old_stage="$(lock_get stage)"
+  [ -n "$langs" ] || langs="$(detect_packs "$T")"
+  for p in $langs; do [ -d "$KIT/languages/$p" ] || die "init: no pack '$p' (available: $(all_packs | tr '\n' ' '))"; done
+  stage="${stage:-${old_stage:-0}}"
+  case "$stage" in 0|1|2|3) ;; *) die "init: --stage must be 0-3" ;; esac
+  if [ -n "$old_stage" ] && [ "$stage" -lt "$old_stage" ]; then die "init: stage $stage is below the recorded stage $old_stage"; fi
+
+  # Union of previously installed packs and requested ones, original order first.
+  local packs="$old_packs" new_packs=""
+  for p in $langs; do case " $packs " in *" $p "*) ;; *) packs="${packs:+$packs }$p"; new_packs="$new_packs $p" ;; esac; done
+
+  say "agent-kit $KIT_VERSION -> $T"
+  say "  packs: ${packs:-none}   stage: $stage$([ "$DRY" = 1 ] && echo '   (dry run)')"
+
+  install_managed
+
+  # Project-owned files, seeded once.
+  local tmp; tmp="$(mktemp -d)"
+  sed "s/{{PROJECT_NAME}}/$(basename "$T")/" "$KIT/core/templates/AGENTS.md" > "$tmp/AGENTS.md"
+  if [ -f "$T/AGENTS.md" ] && ! grep -q 'agent-kit:begin' "$T/AGENTS.md"; then
+    say "  note: existing AGENTS.md kept; agent-kit blocks will be appended to it"
+  fi
+  seed "$tmp/AGENTS.md" "$T/AGENTS.md"
+  seed "$KIT/core/templates/CLAUDE.md" "$T/CLAUDE.md"
+  seed "$KIT/core/templates/forbid.rules" "$T/.agent/forbid.rules"
+  seed "$KIT/core/templates/mistakes.md" "$T/.agent/mistakes.md"
+
+  # Gates: core gates plus each pack's gates, seeded once; packs added later are appended.
+  if [ ! -f "$T/.agent/gates" ]; then
+    cp "$KIT/core/templates/gates" "$tmp/gates"
+    for p in $packs; do { echo; echo "# --- $(pack_field "$p" name) (agent-kit pack: $p) ---"; cat "$KIT/languages/$p/gates"; } >> "$tmp/gates"; done
+    seed "$tmp/gates" "$T/.agent/gates"
+    new_packs=""
+  fi
+  for p in $new_packs; do
+    if ! grep -q "(agent-kit pack: $p)" "$T/.agent/gates"; then
+      say "  append ${p} gates to .agent/gates"; CHANGES=$((CHANGES + 1))
+      [ "$DRY" = 1 ] || { echo; echo "# --- $(pack_field "$p" name) (agent-kit pack: $p) ---"; cat "$KIT/languages/$p/gates"; } >> "$T/.agent/gates"
+    fi
+  done
+  # Pack forbid rules: appended once per pack (the seeded file is project-owned after that).
+  for p in $packs; do
+    if [ -f "$KIT/languages/$p/forbid.rules" ] && ! grep -qs "(agent-kit pack: $p)" "$T/.agent/forbid.rules"; then
+      say "  append $p rules to .agent/forbid.rules"; CHANGES=$((CHANGES + 1))
+      [ "$DRY" = 1 ] || { echo; echo "# --- (agent-kit pack: $p) ---"; cat "$KIT/languages/$p/forbid.rules"; } >> "$T/.agent/forbid.rules"
+    fi
+  done
+
+  # Stage 1+: language tool configs and CI, only where the project has none.
+  if [ "$stage" -ge 1 ]; then
+    local f rel
+    for p in $packs; do
+      [ -d "$KIT/languages/$p/configs" ] || continue
+      while IFS= read -r f; do
+        rel="${f#"$KIT/languages/$p/configs/"}"
+        if [ -e "$T/$rel" ]; then say "  keep   $rel (exists; compare with $KIT/languages/$p/configs/$rel)"
+        else seed "$f" "$T/$rel"; fi
+      done < <(find "$KIT/languages/$p/configs" -type f | sort)
+    done
+    if [ -d "$T/.git" ] && [ ! -d "$T/.gitlab" ] && [ ! -f "$T/.gitlab-ci.yml" ]; then
+      seed "$KIT/core/ci/github-actions.yml" "$T/.github/workflows/verify.yml"
+    fi
+  fi
+
+  rm -rf "$tmp"
+  refresh_blocks "$packs"
+  append_once "$T/.gitignore" ".agent/evidence/"
+  write_lock "$packs" "$stage"
+
+  say ""
+  if [ "$DRY" = 1 ]; then say "dry run: $CHANGES changes would be made"; return 0; fi
+  say "done: $CHANGES changes. Next:"
+  say "  1. Fill the TODO(agent-kit) lines in AGENTS.md (or ask an agent: .agent/skills/bootstrap-project/SKILL.md)"
+  say "  2. Edit .agent/gates so each gate runs a command this project really has"
+  say "  3. Run .agent/bin/verify and commit, including .agent/ (evidence is gitignored)"
+}
+
+cmd_sync() {
+  local targets=() t
+  while [ $# -gt 0 ]; do
+    case "$1" in --dry-run) DRY=1 ;; -*) die "sync: unknown option $1" ;; *) targets+=("$1") ;; esac
+    shift
+  done
+  [ "${#targets[@]}" -gt 0 ] || targets=(".")
+  for t in "${targets[@]}"; do
+    T="$(cd "$t" && pwd)" || die "sync: $t is not a directory"
+    if [ ! -f "$T/.agent/kit.lock" ]; then say "skip $T (no .agent/kit.lock; run agent-kit init first)"; continue; fi
+    CHANGES=0
+    local packs stage p
+    packs="$(lock_get packs)"; stage="$(lock_get stage)"
+    say "sync $T  ($(lock_get kit_version) -> $KIT_VERSION)$([ "$DRY" = 1 ] && echo '  (dry run)')"
+    install_managed
+    refresh_blocks "$packs"
+    write_lock "$packs" "${stage:-0}"
+    # Gates are project-owned: suggest, never apply.
+    for p in $packs; do
+      while IFS= read -r line; do
+        case "$line" in ''|'#'*) continue ;; esac
+        local gname="${line%%:*}"; gname="${gname%\?}"
+        grep -qE "^${gname}\??:" "$T/.agent/gates" || say "  suggest: .agent/gates has no '$gname' gate; the $p pack suggests: $line"
+      done < "$KIT/languages/$p/gates"
+    done
+    say "  $CHANGES changes"
+  done
+}
+
+cmd_doctor() {
+  T="$(cd "${1:-.}" && pwd)"
+  [ -f "$T/.agent/kit.lock" ] || { say "$T: not using agent-kit (no .agent/kit.lock)"; exit 1; }
+  local packs stage problems=0 f s rel
+  packs="$(lock_get packs)"; stage="$(lock_get stage)"
+  say "project:  $T"
+  say "kit:      lock $(lock_get kit_version) ($(lock_get kit_commit)), this kit $KIT_VERSION ($(kit_commit))"
+  say "packs:    ${packs:-none}"
+  say "stage:    ${stage:-0}"
+
+  say "managed files:"
+  for f in "$KIT"/core/bin/*; do
+    rel=".agent/bin/$(basename "$f")"
+    if [ ! -f "$T/$rel" ]; then say "  missing  $rel"; problems=$((problems + 1))
+    elif ! cmp -s "$f" "$T/$rel"; then say "  differs  $rel (sync will overwrite)"; problems=$((problems + 1)); fi
+  done
+  for s in "$KIT"/skills/*/; do for f in "$s"*; do
+    rel=".agent/skills/$(basename "$s")/$(basename "$f")"
+    if [ ! -f "$T/$rel" ]; then say "  missing  $rel"; problems=$((problems + 1))
+    elif ! cmp -s "$f" "$T/$rel"; then say "  differs  $rel (sync will overwrite)"; problems=$((problems + 1)); fi
+  done; done
+  [ "$problems" -eq 0 ] && say "  all in sync"
+
+  say "gates:"
+  if [ -x "$T/.agent/bin/verify" ]; then "$T/.agent/bin/verify" --list | sed 's/^/  /' || problems=$((problems + 1)); fi
+  say "agent docs:"
+  (cd "$T" && .agent/bin/check-agent-docs 2>&1 | sed 's/^/  /') || true
+  say "evidence:"
+  (cd "$T" && .agent/bin/verify --check 2>&1 | sed 's/^/  /') || true
+
+  say "next stage signals:"
+  local ci="no"
+  if grep -rqs 'agent/bin/verify' "$T/.github/workflows" "$T/.gitlab-ci.yml" 2>/dev/null; then ci="yes"; fi
+  say "  CI runs verify: $ci"
+  for p in $packs; do
+    [ -d "$KIT/languages/$p/configs" ] || continue
+    while IFS= read -r f; do
+      rel="${f#"$KIT/languages/$p/configs/"}"
+      if [ -e "$T/$rel" ]; then say "  $p config $rel: present"; else say "  $p config $rel: absent (seeded at stage 1)"; fi
+    done < <(find "$KIT/languages/$p/configs" -type f | sort)
+  done
+  local mistakes=0
+  [ -f "$T/.agent/mistakes.md" ] && mistakes="$(grep -c '^| [0-9]' "$T/.agent/mistakes.md" || true)"
+  say "  mistake ledger entries: $mistakes"
+  [ "$problems" -eq 0 ]
+}
+
+cmd_packs() {
+  local p
+  for p in $(all_packs); do printf '%-12s %-24s detects: %s\n' "$p" "$(pack_field "$p" name)" "$(pack_field "$p" detect)"; done
+}
+
+T="$(pwd)"
+case "${1:-}" in
+  init)    shift; cmd_init "$@" ;;
+  sync)    shift; cmd_sync "$@" ;;
+  doctor)  shift; cmd_doctor "$@" ;;
+  packs)   cmd_packs ;;
+  version) echo "agent-kit $KIT_VERSION ($(kit_commit))" ;;
+  ''|-h|--help|help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command '$1' (try: agent-kit help)" ;;
+esac

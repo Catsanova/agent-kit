@@ -1,0 +1,5 @@
+format: ruff format --check .
+lint: ruff check .
+typecheck: mypy .
+imports?: lint-imports
+test: pytest -q

@@ -1,0 +1,6 @@
+# The kit verifies itself. Run: .agent/bin/verify
+shellcheck: shellcheck -x bin/agent-kit core/bin/* tests/selftest.sh
+agent-docs: .agent/bin/check-agent-docs
+block-budget: for f in languages/*/AGENTS.block.md; do n=$(wc -l < "$f"); [ "$n" -le 10 ] || { echo "$f: $n lines (max 10)"; exit 1; }; done
+selftest: tests/selftest.sh
+own-copy: diff -r core/bin .agent/bin

@@ -1,0 +1,43 @@
+# agent-kit Python pack: ruff config. Project-owned once copied; tighten over time, never loosen to pass.
+line-length = 100
+target-version = "py312"
+
+[format]
+docstring-code-format = true
+
+[lint]
+select = [
+  "E", "F", "W",   # pycodestyle, pyflakes
+  "I",             # import sorting
+  "B",             # bugbear: likely bugs
+  "UP",            # modern syntax
+  "SIM",           # simplifications
+  "C4",            # comprehensions
+  "PT",            # pytest style
+  "RUF",           # ruff-specific
+  "ANN",           # annotations required (types are the contract)
+  "TID",           # tidy imports (banned-api, no relative parent imports)
+  "PGH",           # no blanket type: ignore / noqa
+  "S",             # bandit security subset
+  "BLE",           # no blind `except Exception`
+  "T20",           # no print()
+  "ERA",           # no commented-out code
+  "DTZ",           # no naive datetimes
+]
+ignore = [
+  "ANN401",        # Any is policed by mypy strict instead
+  "S101",          # assert is used for internal invariants
+]
+
+[lint.per-file-ignores]
+"tests/**" = ["S", "ANN", "T20"]
+"**/cli.py" = ["T20"]
+"**/__main__.py" = ["T20"]
+
+[lint.flake8-tidy-imports]
+ban-relative-imports = "parents"
+
+[lint.flake8-tidy-imports.banned-api]
+# Push repeated mistakes here. Example entries:
+"typing.Any".msg = "Use a precise type, a Protocol, or object."
+"requests".msg = "Use the project's HTTP client wrapper (it sets timeouts and retries)."

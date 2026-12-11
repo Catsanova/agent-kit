@@ -1,0 +1,24 @@
+# agent-kit Python pack: architecture rules, checked by `lint-imports` (pip install import-linter).
+# Edit the package name and layers to match the project, then make the gate non-optional
+# (change `imports?:` to `imports:` in .agent/gates).
+[importlinter]
+root_package = myproject
+
+[importlinter:contract:layers]
+name = Layers: outer layers may import inner ones, never the reverse
+type = layers
+layers =
+    myproject.cli | myproject.api
+    myproject.services
+    myproject.domain
+
+[importlinter:contract:domain-is-pure]
+name = Domain has no I/O dependencies
+type = forbidden
+source_modules =
+    myproject.domain
+forbidden_modules =
+    requests
+    httpx
+    sqlalchemy
+    os.path

@@ -1,0 +1,7 @@
+# Banned patterns, checked by .agent/bin/forbid (a gate in .agent/gates). Project-owned.
+# Add a rule when an agent repeats a mistake and no linter rule covers it (skills/push-lower).
+# Each rule: [name], pattern (POSIX ERE), optional paths/except (git globs), why (what to do instead).
+
+[no-conflict-markers]
+pattern: ^(<<<<<<<|>>>>>>>)( |$)
+why: Resolve the merge conflict before committing.

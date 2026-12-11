@@ -1,0 +1,12 @@
+# agent-kit Rust pack: clippy settings. Lint levels live in Cargo.toml [lints] (see README).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+too-many-arguments-threshold = 6
+disallowed-methods = [
+  { path = "std::env::var", reason = "read configuration through the config module" },
+  { path = "std::thread::sleep", reason = "use tokio::time or a timer with cancellation" },
+]
+disallowed-types = [
+  # { path = "std::collections::HashMap", reason = "use IndexMap for deterministic iteration" },
+]

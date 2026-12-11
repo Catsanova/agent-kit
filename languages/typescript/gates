@@ -1,0 +1,5 @@
+format: node_modules/.bin/prettier --check .
+typecheck: node_modules/.bin/tsc --noEmit
+lint: node_modules/.bin/eslint --max-warnings=0 .
+deps?: node_modules/.bin/depcruise src
+test: npm test

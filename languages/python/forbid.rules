@@ -1,0 +1,5 @@
+[py-env-via-settings]
+pattern: os\.(environ|getenv)
+paths: src/**/*.py
+except: src/**/settings.py src/**/config.py
+why: Read configuration through the settings module so every variable is typed, defaulted and documented in one place.

@@ -1,0 +1,63 @@
+# agent-kit Go pack: golangci-lint v2 config. Project-owned once copied; tighten over time.
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard        # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose
+    - depguard             # architecture: forbidden imports per layer (rules below)
+    - errorlint            # errors.Is/As, %w wrapping
+    - exhaustive           # switch over enums must be exhaustive
+    - forbidigo            # banned identifiers (the Go-native forbid)
+    - gocritic
+    - gosec
+    - misspell
+    - nilerr
+    - noctx                # HTTP requests must carry a context
+    - nolintlint           # //nolint needs a linter name and a reason
+    - revive
+    - unconvert
+    - wrapcheck            # errors from other packages must be wrapped
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    forbidigo:
+      forbid:
+        - pattern: ^print(ln)?$
+          msg: use the logger
+        - pattern: ^fmt\.Print.*$
+          msg: use the logger (fmt.Print is for main packages only)
+        - pattern: ^time\.Sleep$
+          msg: use a ticker/timer with context cancellation
+        - pattern: ^panic$
+          msg: return an error; panic only for startup failures in main
+    depguard:
+      rules:
+        domain-is-pure:
+          files: ["**/internal/domain/**"]
+          deny:
+            - pkg: net/http
+              desc: domain must not do I/O; put it in an adapter
+            - pkg: database/sql
+              desc: domain must not do I/O; put it in an adapter
+        no-deprecated:
+          deny:
+            - pkg: io/ioutil
+              desc: use io and os
+            - pkg: github.com/pkg/errors
+              desc: use the standard errors package with %w
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [gosec, wrapcheck, forbidigo]
+      - path: ^cmd/
+        linters: [forbidigo]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

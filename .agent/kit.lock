@@ -1,0 +1,2 @@
+# The kit uses its own core scripts (copied from core/bin; refresh with: cp core/bin/* .agent/bin/).
+stage=1

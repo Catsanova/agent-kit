@@ -1,0 +1,24 @@
+# Runs the same gates agents run locally, and keeps the evidence as a build artifact.
+# Add language toolchain setup steps before "verify" (see the language pack READMEs).
+name: verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # - uses: actions/setup-python@v5   # Python pack
+      # - uses: actions/setup-go@v5       # Go pack
+      # - uses: dtolnay/rust-toolchain@stable  # Rust pack (with: components: rustfmt, clippy)
+      # - uses: actions/setup-node@v4     # TypeScript pack, then: npm ci
+      - name: verify
+        run: .agent/bin/verify
+      - name: evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-evidence
+          path: .agent/evidence/latest/
