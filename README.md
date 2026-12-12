@@ -76,6 +76,9 @@ agent-kit/
 ## Requirements and assumptions
 
 - bash 3.2+ (macOS default works), git, and POSIX tools. No Python/Node needed for the core.
+- Windows: run from Git Bash or WSL. If you unpack the tarball (rather than clone), run
+  `git config core.fileMode false` so Windows' lack of an executable bit does not show every script
+  as modified. `.gitattributes` keeps scripts on LF endings.
 - Projects are git repositories (evidence fingerprints and `forbid` use git).
 - Language packs assume the usual toolchain for that language; missing optional tools are skipped
   visibly, missing required ones fail with a hint.

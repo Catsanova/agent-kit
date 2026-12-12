@@ -1,0 +1,9 @@
+# Shell scripts must keep LF endings or bash fails on Windows checkouts ("\r: command not found").
+* text=auto
+bin/* text eol=lf
+core/bin/* text eol=lf
+.agent/bin/* text eol=lf
+*.sh text eol=lf
+core/templates/gates text eol=lf
+core/templates/forbid.rules text eol=lf
+languages/*/gates text eol=lf

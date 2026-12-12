@@ -54,6 +54,7 @@ scenario_core() {
     check "creates $f" test -e "$d/$f"
   done
   check "gitignores evidence" grep -qxF ".agent/evidence/" "$d/.gitignore"
+  check "pins LF endings for scripts" grep -qxF ".agent/bin/* text eol=lf" "$d/.gitattributes"
   check "AGENTS.md has done block content" grep -q "Done means evidence" "$d/AGENTS.md"
   check "AGENTS.md under line budget" test "$(wc -l < "$d/AGENTS.md")" -le 150
 

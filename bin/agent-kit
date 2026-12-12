@@ -226,6 +226,7 @@ cmd_init() {
   rm -rf "$tmp"
   refresh_blocks "$packs"
   append_once "$T/.gitignore" ".agent/evidence/"
+  append_once "$T/.gitattributes" ".agent/bin/* text eol=lf"
   write_lock "$packs" "$stage"
 
   say ""
